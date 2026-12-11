@@ -1,0 +1,339 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Easy-Chess</title>
+
+<style>
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  padding: 25px 12px;
+  background: #171717;
+  color: white;
+  font-family: Arial, sans-serif;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+}
+
+#game {
+  width: min(94vw, 520px);
+  text-align: center;
+}
+
+h2 { margin: 0 0 5px; }
+
+#rating {
+  color: #aaa;
+  margin-bottom: 18px;
+  font-size: 14px;
+}
+
+#board {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  width: 100%;
+  aspect-ratio: 1;
+  border: 5px solid #333;
+}
+
+.square {
+  border: 0;
+  padding: 0;
+  aspect-ratio: 1;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  font-size: clamp(24px, 8vw, 55px);
+  cursor: pointer;
+  position: relative;
+}
+
+.light { background: #eeeed2; }
+.dark { background: #769656; }
+
+.selected { background: #f6f669 !important; }
+
+.target::after {
+  content: "";
+  width: 25%;
+  height: 25%;
+  border-radius: 50%;
+  background: #3338;
+  position: absolute;
+}
+
+.white-piece {
+  color: white;
+  text-shadow: 1px 2px 3px #222;
+}
+
+.black-piece {
+  color: #151515;
+  text-shadow: 0 1px 2px #fff8;
+}
+
+#status {
+  color: #ccc;
+  min-height: 24px;
+  margin: 14px 0;
+}
+
+#restart {
+  background: #769656;
+  color: white;
+  border: 0;
+  border-radius: 7px;
+  padding: 10px 20px;
+  cursor: pointer;
+  font-size: 15px;
+}
+
+#restart:hover { background: #658348; }
+
+/* Highlights the bot's real non-standard move. */
+.cheat-from { outline: 4px solid #ef4444; outline-offset: -4px; }
+.cheat-to { outline: 4px dashed #ef4444; outline-offset: -4px; }
+</style>
+</head>
+
+<body>
+<div id="game">
+  <h2>Easy-Chess</h2>
+  <div id="rating">200 ELO</div>
+  <div id="board"></div>
+  <div id="status">Loading chess engine...</div>
+  <button id="restart">New game</button>
+</div>
+
+<script type="module">
+import { Chess } from "https://cdn.jsdelivr.net/npm/chess.js@1.4.0/+esm";
+
+let game = new Chess();
+const board = document.getElementById("board");
+const status = document.getElementById("status");
+const pieces = {
+  w: { k:"♔", q:"♕", r:"♖", b:"♗", n:"♘", p:"♙" },
+  b: { k:"♚", q:"♛", r:"♜", b:"♝", n:"♞", p:"♟" }
+};
+
+let selected = null;
+let thinking = false;
+let engineReady = false;
+let engine;
+let lastCheat = null;
+let gameToken = 0;
+
+function showError(message) {
+  status.textContent = "Engine error: " + message;
+}
+
+try {
+  engine = new Worker("./stockfish-19-lite-single.js");
+  engine.onerror = () => showError("Could not load Stockfish. Check that both engine files are uploaded.");
+  engine.onmessage = event => {
+    const message = String(event.data);
+    if (message === "uciok") {
+      engine.postMessage("setoption name Skill Level value 20");
+      engine.postMessage("isready");
+    }
+    if (message === "readyok") {
+      engineReady = true;
+      status.textContent = "Your move.";
+      render();
+    }
+    if (message.startsWith("bestmove")) {
+      const move = message.split(" ")[1];
+      if (move && move !== "(none)" && !game.isGameOver()) {
+        // About one turn in five, the bot really changes the board with an illegal move.
+        if (Math.random() < 0.20 && makeIllegalMove()) return;
+        finishComputerMove(move);
+      } else {
+        thinking = false;
+        render();
+        updateStatus();
+      }
+    }
+  };
+  engine.postMessage("uci");
+} catch (error) {
+  showError("Your browser could not start the chess engine.");
+}
+
+function render() {
+  board.innerHTML = "";
+  const files = "abcdefgh";
+  const legal = selected ? game.moves({ square: selected, verbose: true }) : [];
+  for (let rank = 8; rank >= 1; rank--) {
+    for (let file = 0; file < 8; file++) {
+      const square = files[file] + rank;
+      const piece = game.get(square);
+      const cell = document.createElement("button");
+      cell.className = "square " + ((rank + file) % 2 ? "dark" : "light");
+      if (square === selected) cell.classList.add("selected");
+      if (legal.some(m => m.to === square)) cell.classList.add("target");
+      if (lastCheat && square === lastCheat.from) cell.classList.add("cheat-from");
+      if (lastCheat && square === lastCheat.to) cell.classList.add("cheat-to");
+      if (piece) {
+        cell.textContent = pieces[piece.color][piece.type];
+        cell.classList.add(piece.color === "w" ? "white-piece" : "black-piece");
+      }
+      cell.addEventListener("click", () => clickSquare(square));
+      board.appendChild(cell);
+    }
+  }
+}
+
+function clickSquare(square) {
+  if (thinking || !engineReady || game.isGameOver() || game.turn() !== "w") return;
+  const piece = game.get(square);
+  if (selected) {
+    const moves = game.moves({ square: selected, verbose: true });
+    const chosen = moves.find(m => m.to === square);
+    if (chosen) {
+      let promotion = "q";
+      if (chosen.flags.includes("p")) {
+        const answer = prompt("Promote to q, r, b or n?", "q");
+        promotion = ["q", "r", "b", "n"].includes(answer) ? answer : "q";
+      }
+      game.move({ from: selected, to: square, promotion });
+      selected = null;
+      lastCheat = null;
+      render();
+      updateStatus();
+      if (!game.isGameOver()) computerMove();
+      return;
+    }
+  }
+  selected = piece && piece.color === "w" ? square : null;
+  render();
+}
+
+function boardToFen(position) {
+  const rows = [];
+  for (let r = 0; r < 8; r++) {
+    let row = "", empty = 0;
+    for (let f = 0; f < 8; f++) {
+      const piece = position[r][f];
+      if (!piece) { empty++; continue; }
+      if (empty) { row += empty; empty = 0; }
+      const letter = piece.type;
+      row += piece.color === "w" ? letter.toUpperCase() : letter;
+    }
+    if (empty) row += empty;
+    rows.push(row);
+  }
+  return rows.join("/");
+}
+
+function makeIllegalMove() {
+  const files = "abcdefgh";
+  const position = game.board().map(row => row.map(piece => piece ? { ...piece } : null));
+  const offsets = {
+    p: [[0, 1]],       // black pawn moves backwards
+    n: [[1, 0]],       // knight moves one square sideways
+    b: [[1, 0]],       // bishop moves horizontally
+    r: [[1, 1]],       // rook moves diagonally
+    q: [[1, 2]],       // queen makes a knight-like jump
+    k: [[2, 0]]        // king moves two squares without castling
+  };
+  const candidates = [];
+  for (let r = 0; r < 8; r++) {
+    for (let f = 0; f < 8; f++) {
+      const piece = position[r][f];
+      if (!piece || piece.color !== "b") continue;
+      const from = files[f] + (8 - r);
+      for (const [df, dr] of offsets[piece.type]) {
+        const tf = f + df, tr = (8 - r) + dr;
+        if (tf < 0 || tf > 7 || tr < 1 || tr > 8) continue;
+        if (piece.type === "p" && (tr === 1 || tr === 8)) continue;
+        const target = position[8 - tr][tf];
+        if (target && target.color === "b") continue;
+        if (target && target.type === "k") continue;
+        const to = files[tf] + tr;
+        const isLegal = game.moves({ square: from, verbose: true }).some(m => m.to === to);
+        if (!isLegal) candidates.push({ from, to, piece: { ...piece }, fromRow: r, fromFile: f, toRow: 8 - tr, toFile: tf });
+      }
+    }
+  }
+
+  // Try candidates until one produces a valid position with Black's king safe.
+  for (const candidate of candidates.sort(() => Math.random() - 0.5)) {
+    const next = position.map(row => row.map(piece => piece ? { ...piece } : null));
+    next[candidate.fromRow][candidate.fromFile] = null;
+    next[candidate.toRow][candidate.toFile] = candidate.piece;
+    const placement = boardToFen(next);
+    const fields = game.fen().split(" ");
+    const nextFullmove = Number(fields[5] || 1) + 1;
+    try {
+      // Validate that the resulting board can continue as a chess position.
+      // Check with Black to move to ensure the bot hasn't left its own king in check.
+      const blackToMove = new Chess(`${placement} b - - 0 ${nextFullmove}`);
+      if (blackToMove.isCheck()) continue;
+      const updated = new Chess(`${placement} w - - 0 ${nextFullmove}`);
+      game = updated;
+      lastCheat = { from: candidate.from, to: candidate.to };
+      selected = null;
+      thinking = false;
+      render();
+      status.textContent = `Easy-Chess cheats: ${candidate.from} → ${candidate.to}. Your move.`;
+      return true;
+    } catch (error) {
+      // Try another deliberately illegal move if this board arrangement is rejected.
+    }
+  }
+  return false;
+}
+
+function finishComputerMove(move) {
+  try {
+    game.move({ from: move.slice(0, 2), to: move.slice(2, 4), promotion: move[4] || "q" });
+  } catch (error) {
+    showError("The engine returned an invalid move.");
+  }
+  thinking = false;
+  lastCheat = null;
+  render();
+  updateStatus();
+}
+
+function computerMove() {
+  if (game.isGameOver()) return;
+  thinking = true;
+  status.textContent = "Easy-Chess is thinking...";
+  engine.postMessage("position fen " + game.fen());
+  engine.postMessage("go depth 18");
+}
+
+function updateStatus() {
+  if (game.isCheckmate()) {
+    status.textContent = game.turn() === "w" ? "Checkmate. Easy-Chess wins." : "You beat Easy-Chess.";
+  } else if (game.isDraw()) {
+    status.textContent = "Draw.";
+  } else if (game.isCheck()) {
+    status.textContent = "Check!";
+  } else {
+    status.textContent = thinking ? "Easy-Chess is thinking..." : "Your move.";
+  }
+}
+
+document.getElementById("restart").onclick = () => {
+  gameToken++;
+  game = new Chess();
+  selected = null;
+  lastCheat = null;
+  thinking = false;
+  if (engine) engine.postMessage("stop");
+  render();
+  updateStatus();
+};
+
+render();
+</script>
+</body>
+</html>
